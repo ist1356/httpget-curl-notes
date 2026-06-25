@@ -1,0 +1,5 @@
+{
+  "timeout_seconds": 12,
+  "retries": 2,
+  "user_agent": "httpget/1.0"
+}
