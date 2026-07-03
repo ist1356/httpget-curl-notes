@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+root_dir=$(cd -- "$script_dir/.." && pwd)
+# shellcheck source=../lib/http_helpers.sh
+source "$root_dir/lib/http_helpers.sh"
+
+usage() {
+  cat <<'USAGE'
+Usage: httpget [options] URL
+
+Options:
+  -X, --method METHOD      HTTP method (default: GET)
+  -d, --data DATA          Request body for curl --data
+  -c, --config FILE        JSON config file
+  -t, --timeout SECONDS    Maximum request time
+  -r, --retries COUNT      Transport retry count
+  -A, --user-agent VALUE   User-Agent header
+  -h, --help               Show this help
+
+Environment:
+  HTTPGET_BODY=1           Print the response body after the summary line
+USAGE
+}
+
+require_value() {
+  if (($# < 2)); then
+    http_die "missing value for $1"
+  fi
+}
+
+config_file="$root_dir/config/httpget.json"
+method="GET"
+data=""
+timeout=""
+retries=""
+user_agent=""
+url=""
+
+while (($# > 0)); do
+  case $1 in
+    -X|--method)
+      require_value "$@"
+      method=${2:-}
+      shift 2
+      ;;
+    -d|--data)
+      require_value "$@"
+      data=${2:-}
+      shift 2
+      ;;
+    -c|--config)
+      require_value "$@"
+      config_file=${2:-}
+      shift 2
+      ;;
+    -t|--timeout)
+      require_value "$@"
+      timeout=${2:-}
+      shift 2
+      ;;
+    -r|--retries)
+      require_value "$@"
+      retries=${2:-}
+      shift 2
+      ;;
+    -A|--user-agent)
+      require_value "$@"
+      user_agent=${2:-}
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      http_die "unknown option: $1"
+      ;;
+    *)
+      url=$1
+      shift
+      ;;
+  esac
+done
+
+if [[ -z $url ]]; then
+  usage >&2
+  exit 2
+fi
+http_validate_url "$url"
+
+if [[ ! -r $config_file ]]; then
+  http_die "config not readable: $config_file"
+fi
+
+if [[ -z $timeout ]]; then
+  timeout=$(http_read_number "$config_file" timeout_seconds "$http_default_timeout")
+fi
+if [[ -z $retries ]]; then
+  retries=$(http_read_number "$config_file" retries 1)
+fi
+if [[ -z $user_agent ]]; then
+  user_agent=$(http_read_string "$config_file" user_agent "$http_user_agent")
+fi
+
+[[ $timeout =~ ^[1-9][0-9]*$ ]] || http_die "timeout must be a positive integer"
+[[ $retries =~ ^[0-9]+$ ]] || http_die "retries must be a non-negative integer"
+
+tmp_body=$(mktemp)
+tmp_headers=$(mktemp)
+tmp_err=$(mktemp)
+trap 'rm -f "$tmp_body" "$tmp_headers" "$tmp_err"' EXIT
+
+curl_args=(
+  --silent
+  --show-error
+  --location
+  --max-time "$timeout"
+  --user-agent "$user_agent"
+  --output "$tmp_body"
+  --dump-header "$tmp_headers"
+  --write-out '%{http_code} %{time_total} %{time_connect} %{time_starttransfer} %{size_download}\n'
+)
+
+if [[ $method != "GET" ]]; then
+  curl_args+=(--request "$method")
+fi
+if [[ -n $data ]]; then
+  curl_args+=(--data "$data")
+fi
+
+attempt=0
+result=""
+while (( attempt <= retries )); do
+  attempt=$((attempt + 1))
+  if result=$(curl "${curl_args[@]}" "$url" 2>"$tmp_err"); then
+    break
+  fi
+  if (( attempt > retries )); then
+    printf 'httpget: request failed after %d attempts\n' "$attempt" >&2
+    if [[ -s $tmp_err ]]; then
+      sed 's/^/httpget: /' "$tmp_err" >&2
+    fi
+    exit 1
+  fi
+  sleep 1
+done
+
+read -r status total connect starttransfer size <<<"$result"
+printf 'status=%s total=%ss connect=%ss starttransfer=%ss bytes=%s\n' \
+  "$status" "$(http_format_seconds "$total")" "$(http_format_seconds "$connect")" \
+  "$(http_format_seconds "$starttransfer")" "$size"
+
+if [[ ${HTTPGET_BODY:-0} == "1" ]]; then
+  cat "$tmp_body"
+fi
